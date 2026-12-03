@@ -2,10 +2,15 @@ name: IFSL cup sync
 
 on:
   schedule:
-    # ask every 30 minutes: GitHub drops many scheduled runs (since 2026-11-16 only a few a day fire), so we ask
-    # often and the "fresh enough?" step below skips a run when the data was updated less than 75 minutes ago
+    # only a backup: the runs form a never-ending chain (see sync_loop.py). If the chain ever breaks,
+    # the next scheduled run GitHub actually fires starts it again.
     - cron: "7,37 * * * *"
   workflow_dispatch:          # "Run workflow" button in the Actions tab — also used by a run to start its follow-up
+    inputs:
+      resume:
+        description: "Follow-up runs only: wait = keep waiting for the next collection, retry = collect now"
+        required: false
+        default: ""
   push:                       # run right away when the scraper code changes (the bot's data commits don't trigger runs)
     branches: [main]
     paths: ["*.py", "requirements.txt", ".github/workflows/**"]
@@ -16,63 +21,40 @@ permissions:
 
 concurrency:
   group: cup-sync
-  cancel-in-progress: false
+  cancel-in-progress: false   # one run at a time; a newer waiting run replaces an older waiting one
 
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 355        # a night run waits for the games to end (sync_loop.py hands over before this)
+    timeout-minutes: 355        # sync_loop.py hands over to a follow-up run before this
     steps:
       - uses: actions/checkout@v5
 
-      # Scheduled runs only, and only in the daytime (06:00–15:00 UTC): skip when the data is still fresh (updated
-      # < 75 min ago). Evening/night runs never skip — they keep the overnight chain going (see sync_loop.py).
-      # A skip can only REDUCE duplicate daytime runs; a late/delayed run always goes ahead once the data is old.
-      - name: Fresh enough?
-        id: gate
-        run: |
-          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
-          import datetime, json, os
-          run = "true"
-          hour = datetime.datetime.now(datetime.timezone.utc).hour
-          if os.environ.get("GITHUB_EVENT_NAME") == "schedule" and 6 <= hour < 15:
-              try:
-                  upd = json.load(open("cup-data.json"))["updated"]
-                  age = datetime.datetime.now(datetime.timezone.utc) - datetime.datetime.strptime(upd, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
-                  if age < datetime.timedelta(minutes=75):
-                      run = "false"
-                      print(f"data is {int(age.total_seconds() // 60)} min old — skipping this run", file=__import__("sys").stderr)
-              except Exception as e:
-                  print(f"could not read the data age ({e}) — running", file=__import__("sys").stderr)
-          print(f"run={run}")
-          EOF
-
       - uses: actions/setup-python@v6
-        if: ${{ steps.gate.outputs.run == 'true' }}
         with:
           python-version: "3.12"
           cache: pip
 
       - name: Install dependencies
-        if: ${{ steps.gate.outputs.run == 'true' }}
         run: pip install -r requirements.txt
 
-      # cup + drafts + trades, commit — and at night: wait until the games are over, then collect
+      # collect (cup + drafts + trades, commit) at the fixed times, waiting in between
       - name: Collect the data
-        if: ${{ steps.gate.outputs.run == 'true' }}
+        env:
+          RESUME: ${{ inputs.resume }}
         run: python sync_loop.py
 
       - name: Keep pages the cup scraper couldn't read (for debugging)
-        if: ${{ !cancelled() && steps.gate.outputs.run == 'true' && hashFiles('debug/*.html') != '' }}
+        if: ${{ !cancelled() && hashFiles('debug/*.html') != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: unreadable-pages
           path: debug/
           retention-days: 7
 
-      # the night wait ran out of time — start a follow-up run that carries on (not dependent on GitHub's schedule)
+      # out of time — start the next link of the chain (not dependent on GitHub's schedule)
       - name: Start a follow-up run
-        if: ${{ !cancelled() && steps.gate.outputs.run == 'true' && hashFiles('continue.flag') != '' }}
+        if: ${{ !cancelled() && hashFiles('continue.flag') != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run cup-sync.yml --ref main --repo "$GITHUB_REPOSITORY"
+        run: gh workflow run cup-sync.yml --ref main --repo "$GITHUB_REPOSITORY" -f resume="$(cat continue.flag)"

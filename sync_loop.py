@@ -1,22 +1,23 @@
 """
-IFSL data sync — one workflow run.
+IFSL data sync — one link of a never-ending chain of workflow runs.
 
-Why this exists: GitHub fires our scheduled runs rarely (sometimes 8–12 h apart), and a run that
-lands while NBA games are live gets no stats (Yahoo hides the matchup stats table during games).
-So the runs don't depend on GitHub's timing:
+Why this exists: GitHub fires our scheduled runs rarely and unpredictably (on 2026-12-02 none at all
+from 16:08 until the next day noon), and a run that lands while NBA games are live gets no stats
+(Yahoo hides the matchup stats table during games). So the data doesn't depend on GitHub's timing:
 
-  * fixed MORNING collections at 08:05, 09:05, 10:05 and 11:05 Israel time (after the night's games);
-  * a run that starts in the evening (from 17:00) or at night collects (evening only) and then stays on —
-    handing over to follow-up runs before GitHub's time limit — through all the morning collections;
-  * a run between 11:05 and 17:00 collects once and stops.
+  * fixed collections at 08:05, 09:05, 10:05, 11:05, 13:05 and 16:05 Israel time, every day;
+  * a run waits for the next one and never just ends: before GitHub's time limit it starts a follow-up
+    run (workflow_dispatch with resume=wait/retry) that carries on — a chain that runs 24/7;
+  * the 30-minute schedule is only a backup that restarts the chain if it ever breaks
+    (a run that starts that way collects right away when the data is old, except during the night games).
 
-So ONE run fired anywhere between 17:00 and 11:00 is enough for the whole next morning.
 If games are still live during a collection (stats hidden), it retries every 20 minutes.
 Times are Israel local time (Asia/Jerusalem), so daylight-saving changes don't shift them.
 
 A collection = cup_scrape.py + drafts_scrape.py + trades_scrape.py, then commit the data files.
 """
 import datetime
+import json
 import os
 import subprocess
 import sys
@@ -30,7 +31,8 @@ PAUSE = 20 * 60                                  # between collections while gam
 # fixed collections (Israel time): every morning hour after the night's games, plus 13:05 and 16:05 because Yahoo
 # sometimes finishes its weekly totals hours later (2026-11-23: Sunday's games were missing from 11:00 until ~15:00)
 MORNING = [(8, 5), (9, 5), (10, 5), (11, 5), (13, 5), (16, 5)]
-EVENING_HOUR = 17                                # from 17:00 a run stays on until the morning collections are done
+STALE_MINUTES = 75                               # a fresh start collects right away only if the data is older than this
+NIGHT_FROM = 1                                   # …and not between 01:00 and the first morning collection (games are live)
 LIVE_FLAG = os.path.join(HERE, "live_mode.flag")
 CONTINUE_FLAG = os.path.join(HERE, "continue.flag")
 
@@ -76,14 +78,16 @@ def seconds_left():
     return MAX_SECONDS - (time.time() - start)
 
 
-def sleep_or_hand_over(seconds, why):
+def sleep_or_hand_over(seconds, why, resume):
     """Sleep. If that would run past the time limit: sleep what's left of this run, then ask for a
-    follow-up run and stop (the follow-up sleeps the rest — never a chain of instant runs)."""
+    follow-up run and stop (the follow-up sleeps the rest — never a chain of instant runs).
+    resume = what the follow-up does first: "retry" = collect right away, "wait" = keep waiting."""
     budget = seconds_left() - 600
     if seconds > budget:
         print(f"{why}: waiting {int(max(budget, 0) // 60)} min, then a follow-up run continues", flush=True)
         time.sleep(max(budget, 0))
-        open(CONTINUE_FLAG, "w").close()
+        with open(CONTINUE_FLAG, "w") as f:
+            f.write(resume)
         sys.exit(0)
     print(f"{why}: waiting {int(seconds // 60)} min", flush=True)
     time.sleep(seconds)
@@ -91,8 +95,8 @@ def sleep_or_hand_over(seconds, why):
 
 def collect():
     live = run_pass()
-    while live:   # games still on — try again in a bit
-        sleep_or_hand_over(PAUSE, "Games still live")
+    while live:   # games still on — try again in a bit (a follow-up run collects right away: "retry")
+        sleep_or_hand_over(PAUSE, "Games still live", "retry")
         live = run_pass()
 
 
@@ -100,26 +104,41 @@ def morning_times(day):
     return [datetime.datetime(day.year, day.month, day.day, h, m, tzinfo=IL) for h, m in MORNING]
 
 
-def main():
+def next_collection():
     now = now_il()
-    first, last = morning_times(now)[0], morning_times(now)[-1]
-    if now.hour >= EVENING_HOUR:
-        collect()                                                    # evening: collect now…
-        todo = morning_times(now + datetime.timedelta(days=1))       # …and stay on for tomorrow morning
-    elif now < first:
-        todo = morning_times(now)                                    # night: wait for this morning
-    elif now <= last:
-        collect()                                                    # during the morning: collect now…
-        todo = [t for t in morning_times(now) if t > now_il()]       # …and the rest of this morning
+    for t in morning_times(now) + morning_times(now + datetime.timedelta(days=1)):
+        if t > now:
+            return t
+
+
+def data_age_minutes():
+    try:
+        with open(os.path.join(HERE, "cup-data.json"), encoding="utf-8") as f:
+            upd = json.load(f)["updated"]
+        upd = datetime.datetime.strptime(upd, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+        return (datetime.datetime.now(datetime.timezone.utc) - upd).total_seconds() / 60
+    except Exception as e:
+        print(f"Could not read the data age ({e})", flush=True)
+        return 10 ** 6
+
+
+def main():
+    resume = os.environ.get("RESUME", "")
+    now = now_il()
+    age = data_age_minutes()
+    if resume == "retry":
+        collect()                                   # the previous run was waiting for live games to end
+    elif resume == "wait":
+        pass                                        # a follow-up of a waiting run: keep waiting
+    elif age >= STALE_MINUTES and not (NIGHT_FROM <= now.hour and now < morning_times(now)[0]):
+        collect()                                   # a fresh start (schedule/push/manual) with old data
     else:
-        collect()                                                    # midday/afternoon: collect once
-        todo = []
-    for t in todo:
-        wait = (t - now_il()).total_seconds()
-        if wait > 0:
-            sleep_or_hand_over(wait, f"Next collection at {t:%H:%M} Israel")
+        print(f"No collection now (data is {int(age)} min old, {now:%H:%M} Israel)", flush=True)
+    # then never stop: wait for each fixed collection, handing over to follow-up runs before the time limit
+    while True:
+        t = next_collection()
+        sleep_or_hand_over((t - now_il()).total_seconds(), f"Next collection at {t:%a %H:%M} Israel", "wait")
         collect()
-    print("Done.", flush=True)
 
 
 if __name__ == "__main__":
