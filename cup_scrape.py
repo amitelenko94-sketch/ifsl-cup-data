@@ -84,7 +84,8 @@ def fetch(url):
 
 
 def num(text):
-    text = text.strip()
+    # Yahoo writes thousands with a comma ("1,007" points — first seen in the 14-day week 7)
+    text = text.strip().replace(",", "")
     if text in ("", "-"):
         return None
     try:
@@ -94,7 +95,7 @@ def num(text):
 
 
 def made_attempts(text):
-    m = re.match(r"^\s*(\d+)\s*/\s*(\d+)\s*$", text)
+    m = re.match(r"^\s*(\d+)\s*/\s*(\d+)\s*$", text.replace(",", ""))
     return (int(m.group(1)), int(m.group(2))) if m else (None, None)
 
 
